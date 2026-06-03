@@ -1,37 +1,3 @@
-/// ============================================================
-/// 5v5 Real-Time Competitive Matchmaker — main.rs  (v3)
-/// ============================================================
-/// All five original flaws fixed, plus the v2 conflict explosion
-/// addressed with a Claimed-ID set per snapshot cycle.
-///
-/// Architecture:
-///
-///   Ticker thread  →  produces one sorted snapshot per TICK_MS
-///                     and publishes it on the SnapshotBus.
-///
-///   SnapshotBus    →  also owns a per-snapshot ClaimSet: a shared
-///                     bitfield workers use to atomically "reserve"
-///                     player indices before paying the full eviction
-///                     cost.  Claim succeeds with a single CAS; on
-///                     the next tick the ClaimSet is wiped.
-///
-///   Workers        →  each owns a non-overlapping MMR stripe.
-///                     On each tick they:
-///                       1. Read the shared snapshot (Arc clone, O(1))
-///                       2. Find a window in their stripe
-///                       3. CAS-claim all 10 indices atomically
-///                       4. Only then call evict_batch on the real pool
-///
-///   This eliminates the eviction-conflict stampede while keeping
-///   workers fully independent and lock-free on the hot path.
-///
-/// Fixes retained from v2:
-///   - Region / ping constraint
-///   - Mutual-acceptance quality gate (vs. max-spread)
-///   - Relaxation tier distribution in metrics (vs. wall-clock counter)
-///   - Brute-force C(10,5)=252 optimal team split
-/// ============================================================
-
 use std::{
     collections::HashMap,
     sync::{
@@ -53,7 +19,7 @@ const RELAX_EPOCH_SECS: f64   = 5.0;
 const WORKER_THREADS:   usize = 4;
 const TICK_MS:          u64   = 10;
 const MONITOR_SECS:     u64   = 1;
-const REGIONS:          u8    = 4;   // 0=NA 1=EU 2=APAC 3=SA
+const REGIONS:          u8    = 4;   
 const MMR_MAX:          f64   = 3000.0;
 // ────────────────────────────────────────────────────────────
 
@@ -75,8 +41,6 @@ impl Player {
     pub fn wait_secs(&self) -> f64 {
         (now_ms().saturating_sub(self.enqueued_at)) as f64 / 1_000.0
     }
-
-    /// Per-player acceptance window, widens every RELAX_EPOCH_SECS.
     pub fn allowed_window(&self) -> f64 {
         let epochs = (self.wait_secs() / RELAX_EPOCH_SECS).floor();
         (BASE_MMR_WINDOW + epochs * RELAX_STEP).min(MAX_MMR_WINDOW)
@@ -173,18 +137,6 @@ impl PlayerPool {
     }
 }
 
-// ── ClaimSet ──────────────────────────────────────────────────
-//
-// A per-snapshot array of atomic bytes — one per player position in
-// the snapshot.  A worker atomically swaps 0→1 for all 10 indices in
-// its chosen window; if any index is already 1 (taken by another worker
-// on the *same* tick), it backs off and tries the next window.
-//
-// Because the ClaimSet is replaced on each new tick, there's no
-// need to "unclaim" on rollback — stale claims simply vanish.
-//
-// Cost: 10 atomic byte CAS operations per match formed, vs. v2's
-// 10 Mutex lock/unlock pairs + HashMap removals + re-inserts on failure.
 
 pub struct ClaimSet {
     slots: Vec<AtomicU8>,
@@ -195,9 +147,6 @@ impl ClaimSet {
         Self { slots: (0..n).map(|_| AtomicU8::new(0)).collect() }
     }
 
-    /// Try to claim all indices.  Returns true only if every index
-    /// transitions 0→1 in this call.  On failure the already-set
-    /// indices are left at 1 (they expire with the tick).
     pub fn try_claim(&self, indices: &[usize]) -> bool {
         for &i in indices {
             if self.slots[i].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
@@ -243,11 +192,6 @@ impl SnapshotBus {
     }
 }
 
-// ── mutual-acceptance quality gate ────────────────────────────
-//
-// Every player in the window must accept every other player.
-// Because the slice is MMR-sorted, only endpoint checks are needed:
-//   for each player p:  |p.mmr - lo| ≤ p.window  AND  |hi - p.mmr| ≤ p.window
 
 fn mutually_accepted(window: &[Player]) -> bool {
     debug_assert_eq!(window.len(), MATCH_SIZE);
@@ -351,9 +295,8 @@ fn worker_loop(
             continue;
         }
 
-        // ① Find + claim a window (cheap: atomics only)
         let Some(indices) = find_window(&tick, stripe_lo, stripe_hi, &metrics) else {
-            // No window available this tick — yield until next tick
+            
             if tick_ptr == last_tick {
                 thread::sleep(Duration::from_millis(TICK_MS / 2));
             }
@@ -365,16 +308,14 @@ fn worker_loop(
         let candidate_ids: Vec<u64> = indices.iter().map(|&i| tick.players[i].id).collect();
         drop(tick); // release snapshot Arc
 
-        // ② Evict from the real pool (should almost always succeed now)
         let evicted = pool.evict_batch(&candidate_ids);
         if evicted.len() < MATCH_SIZE {
-            // Extremely rare: player disconnected between snapshot and eviction
             metrics.evict_conflicts.fetch_add(1, Ordering::Relaxed);
             for p in evicted { pool.insert(p); }
             continue;
         }
 
-        // ③ Build match
+        
         let mut players = evicted;
         players.sort_unstable_by(|a, b| a.mmr.partial_cmp(&b.mmr).unwrap());
 
