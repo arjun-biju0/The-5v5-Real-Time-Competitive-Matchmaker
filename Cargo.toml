@@ -1,0 +1,15 @@
+[package]
+name = "matchmaker"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "matchmaker"
+path = "src/main.rs"
+
+[[bin]]
+name = "simulate"
+path = "src/simulate.rs"
+
+[dependencies]
+rand = "0.8"
